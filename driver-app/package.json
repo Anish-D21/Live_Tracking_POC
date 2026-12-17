@@ -11,6 +11,8 @@
   },
   "dependencies": {
     "expo": "~52.0.25",
+    "expo-asset": "~11.0.5",
+    "expo-build-properties": "~0.13.3",
     "expo-location": "~18.0.5",
     "expo-sqlite": "~15.0.6",
     "expo-status-bar": "~2.0.1",
