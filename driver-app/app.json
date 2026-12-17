@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "FleetPulse Driver",
+    "slug": "fleetpulse-driver",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.fleetpulse.driver",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow FleetPulse Driver to track vehicle position during active duty shifts.",
+          "locationAlwaysPermission": "Allow FleetPulse Driver to continue duty telemetry in the background.",
+          "locationWhenInUsePermission": "Allow FleetPulse Driver to access GPS location while on duty.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      "expo-sqlite"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "00000000-0000-0000-0000-000000000000"
+      }
+    }
+  }
+}
