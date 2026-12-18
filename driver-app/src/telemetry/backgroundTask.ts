@@ -6,7 +6,7 @@ import {
   evaluateAdaptiveTelemetry,
 } from './adaptiveRules';
 import { TelemetryPacket } from './schema';
-import { RuntimeConfig, sendOrBufferPacket } from './transport';
+import { FlushResult, RuntimeConfig, sendOrBufferPacket } from './transport';
 
 export const LOCATION_TASK_NAME = 'FLEETPULSE_BACKGROUND_LOCATION';
 
@@ -80,6 +80,17 @@ export function updateCounters(patch: Partial<TelemetrySnapshot>): void {
   emit();
 }
 
+export function applyFlushResult(res: FlushResult): void {
+  snapshot = {
+    ...snapshot,
+    sentCount: snapshot.sentCount + res.flushedCount,
+    bufferedCount: res.bufferedCount,
+    online: res.online,
+    lastError: res.error,
+  };
+  emit();
+}
+
 export function nextSequence(): number {
   return seqCounter++;
 }
@@ -117,6 +128,15 @@ export async function processLocationObject(
   };
 
   if (!decision.shouldSend) {
+    if (decision.reason === 'jitter_filtered') {
+      console.log(
+        `[adaptive] Filtered GPS sample: speed=${speedKmh} km/h (<5) or accuracy=${accuracyM}m (>25)`,
+      );
+    } else {
+      console.log(
+        `[adaptive] Skipping GPS sample (${decision.reason}): interval=${decision.targetIntervalSec}s, speed=${speedKmh} km/h`,
+      );
+    }
     emit();
     return;
   }
@@ -135,6 +155,10 @@ export async function processLocationObject(
     event: decision.reason === 'heading_turn' ? 'HEADING_TURN' : null,
     seq: nextSequence(),
   };
+
+  console.log(
+    `[adaptive] Transmitting packet seq=${packet.seq} reason=${decision.reason} speed=${speedKmh} km/h heading=${heading}° acc=${accuracyM}m`,
+  );
 
   adaptiveState.lastSentTs = ts;
   adaptiveState.lastSentHeading = heading;

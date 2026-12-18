@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  Platform,
+  StatusBar as RNStatusBar,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -19,6 +22,7 @@ import {
 import {
   LOCATION_TASK_NAME,
   TelemetrySnapshot,
+  applyFlushResult,
   getRuntimeConfig,
   nextSequence,
   processLocationObject,
@@ -28,7 +32,14 @@ import {
   updateRuntimeConfig,
 } from './src/telemetry/backgroundTask';
 import { TelemetryPacket } from './src/telemetry/schema';
-import { flushOfflineBuffer } from './src/telemetry/transport';
+import {
+  flushOfflineBuffer,
+  normalizeBaseUrl,
+  testServerHealth,
+} from './src/telemetry/transport';
+
+const ANDROID_TOP_INSET =
+  Platform.OS === 'android' ? Math.max(RNStatusBar.currentHeight ?? 32, 24) + 8 : 0;
 
 function formatReasonLabel(snapshot: TelemetrySnapshot): string {
   const d = snapshot.lastDecision;
@@ -57,6 +68,12 @@ export default function App() {
   const [onDuty, setOnDuty] = useState(false);
   const [fgGranted, setFgGranted] = useState(false);
   const [bgGranted, setBgGranted] = useState(false);
+  const [flushing, setFlushing] = useState(false);
+  const [testingHealth, setTestingHealth] = useState(false);
+  const [feedbackBanner, setFeedbackBanner] = useState<{
+    kind: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot>({
     lastPacket: null,
     lastDecision: null,
@@ -122,12 +139,15 @@ export default function App() {
 
     // Flush any previously buffered points when coming on duty
     const flushRes = await flushOfflineBuffer(serverUrl);
-    updateCounters({
-      sentCount: snapshot.sentCount + flushRes.flushedCount,
-      bufferedCount: flushRes.bufferedCount,
-      online: flushRes.online,
-      lastError: flushRes.error,
-    });
+    applyFlushResult(flushRes);
+    if (flushRes.error) {
+      setFeedbackBanner({ kind: 'error', text: flushRes.error });
+    } else if (flushRes.flushedCount > 0) {
+      setFeedbackBanner({
+        kind: 'success',
+        text: `Flushed ${flushRes.flushedCount} buffered packet(s) on duty start.`,
+      });
+    }
 
     fgSubRef.current?.remove();
     fgSubRef.current = await Location.watchPositionAsync(
@@ -207,27 +227,91 @@ export default function App() {
     }
 
     const bufferedCount = await enqueueBufferedPackets(packets);
+    const msg = `Queued 10 dead-zone points in SQLite (total buffered: ${bufferedCount}).`;
     updateCounters({
       bufferedCount,
       online: false,
-      lastError: 'Simulated dead-zone: 10 points queued in SQLite',
+      lastError: msg,
     });
+    setFeedbackBanner({ kind: 'info', text: msg });
   }
 
   async function handleFlushNow(): Promise<void> {
-    const res = await flushOfflineBuffer(serverUrl);
-    updateCounters({
-      sentCount: snapshot.sentCount + res.flushedCount,
-      bufferedCount: res.bufferedCount,
-      online: res.online,
-      lastError: res.error,
-    });
+    if (flushing) return;
+    setFlushing(true);
+
+    try {
+      const pendingBefore = await getBufferedCount();
+      if (pendingBefore === 0) {
+        setFeedbackBanner({
+          kind: 'info',
+          text: 'SQLite buffer is empty (0 packets waiting to flush).',
+        });
+        return;
+      }
+
+      const normalizedUrl = normalizeBaseUrl(serverUrl);
+      setServerUrl(normalizedUrl);
+      updateRuntimeConfig({ serverUrl: normalizedUrl });
+
+      const res = await flushOfflineBuffer(normalizedUrl);
+      applyFlushResult(res);
+
+      if (res.error) {
+        setFeedbackBanner({
+          kind: 'error',
+          text: `Flush failed: ${res.error}`,
+        });
+      } else {
+        setFeedbackBanner({
+          kind: 'success',
+          text: `Flushed ${res.flushedCount} packet(s) to ${normalizedUrl}/api/telemetry.`,
+        });
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      updateCounters({ online: false, lastError: message });
+      setFeedbackBanner({ kind: 'error', text: `Flush failed: ${message}` });
+    } finally {
+      setFlushing(false);
+    }
   }
 
+  async function handleTestConnection(): Promise<void> {
+    if (testingHealth) return;
+    setTestingHealth(true);
+    try {
+      const normalized = normalizeBaseUrl(serverUrl);
+      setServerUrl(normalized);
+      updateRuntimeConfig({ serverUrl: normalized });
+      const res = await testServerHealth(normalized);
+      updateCounters({
+        online: res.ok,
+        lastError: res.ok ? null : res.message,
+      });
+      setFeedbackBanner({
+        kind: res.ok ? 'success' : 'error',
+        text: res.message,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      updateCounters({ online: false, lastError: message });
+      setFeedbackBanner({ kind: 'error', text: message });
+    } finally {
+      setTestingHealth(false);
+    }
+  }
+
+  const activeErrorText =
+    feedbackBanner?.kind === 'error' ? feedbackBanner.text : snapshot.lastError;
+
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="light" />
-      <ScrollView contentContainerStyle={styles.container}>
+    <SafeAreaView style={[styles.safeArea, styles.androidSafeArea]}>
+      <StatusBar style="light" backgroundColor="#0B1120" />
+      <ScrollView
+        contentContainerStyle={styles.container}
+        keyboardShouldPersistTaps="handled"
+      >
         <View style={styles.header}>
           <Text style={styles.title}>FleetPulse Driver</Text>
           <View
@@ -299,10 +383,28 @@ export default function App() {
           </View>
         </View>
 
+        {/* Visible Status / Error Banner */}
+        {feedbackBanner ? (
+          <View
+            style={[
+              styles.banner,
+              feedbackBanner.kind === 'error'
+                ? styles.bannerError
+                : feedbackBanner.kind === 'success'
+                  ? styles.bannerSuccess
+                  : styles.bannerInfo,
+            ]}
+          >
+            <Text style={styles.bannerText}>{feedbackBanner.text}</Text>
+          </View>
+        ) : null}
+
         {/* Server URL & Vehicle Config */}
         <View style={styles.card}>
           <Text style={styles.sectionTitle}>Backend Endpoint & Identity</Text>
-          <Text style={styles.inputLabel}>Server URL (PC LAN IP or Tunnel)</Text>
+          <Text style={styles.inputLabel}>
+            Server URL (http://LAN-IP:8080 or https://tunnel)
+          </Text>
           <TextInput
             style={styles.input}
             value={serverUrl}
@@ -312,6 +414,20 @@ export default function App() {
             placeholder="http://192.168.1.100:8080"
             placeholderTextColor="#64748B"
           />
+
+          <TouchableOpacity
+            style={styles.testButton}
+            disabled={testingHealth}
+            onPress={() => void handleTestConnection()}
+          >
+            {testingHealth ? (
+              <ActivityIndicator size="small" color="#38BDF8" />
+            ) : (
+              <Text style={styles.testButtonText}>
+                Test Connection (/health)
+              </Text>
+            )}
+          </TouchableOpacity>
 
           <View style={styles.inlineRow}>
             <View style={styles.halfField}>
@@ -355,8 +471,8 @@ export default function App() {
             {bgGranted ? 'OK' : 'Pending'} | Link{' '}
             {snapshot.online ? 'Online' : 'Offline/Buffered'}
           </Text>
-          {snapshot.lastError ? (
-            <Text style={styles.errorLine}>{snapshot.lastError}</Text>
+          {activeErrorText ? (
+            <Text style={styles.errorLine}>{activeErrorText}</Text>
           ) : null}
         </View>
 
@@ -372,13 +488,21 @@ export default function App() {
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={styles.flushButton}
+            style={[styles.flushButton, flushing && styles.buttonDisabled]}
+            disabled={flushing}
             onPress={() => void handleFlushNow()}
           >
-            <Text style={styles.flushButtonText}>
-              Flush Buffered Packets Now ({snapshot.bufferedCount})
-            </Text>
+            {flushing ? (
+              <ActivityIndicator size="small" color="#38BDF8" />
+            ) : (
+              <Text style={styles.flushButtonText}>
+                Flush Buffered Packets Now ({snapshot.bufferedCount})
+              </Text>
+            )}
           </TouchableOpacity>
+          <Text style={styles.helperNote}>
+            Buffered packets bypass adaptive speed/accuracy filters when flushing.
+          </Text>
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -390,14 +514,19 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#0B1120',
   },
+  androidSafeArea: {
+    paddingTop: ANDROID_TOP_INSET,
+  },
   container: {
     padding: 16,
+    paddingBottom: 32,
     gap: 14,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    paddingTop: 4,
   },
   title: {
     color: '#F8FAFC',
@@ -487,6 +616,29 @@ const styles = StyleSheet.create({
     marginTop: 4,
     textAlign: 'center',
   },
+  banner: {
+    padding: 11,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  bannerError: {
+    backgroundColor: '#450A0A',
+    borderColor: '#EF4444',
+  },
+  bannerSuccess: {
+    backgroundColor: '#052E16',
+    borderColor: '#10B981',
+  },
+  bannerInfo: {
+    backgroundColor: '#1E293B',
+    borderColor: '#38BDF8',
+  },
+  bannerText: {
+    color: '#F8FAFC',
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+  },
   card: {
     backgroundColor: '#111827',
     borderRadius: 12,
@@ -514,6 +666,19 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     fontSize: 13,
   },
+  testButton: {
+    backgroundColor: '#0F172A',
+    borderWidth: 1,
+    borderColor: '#334155',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  testButtonText: {
+    color: '#38BDF8',
+    fontSize: 12,
+    fontWeight: '600',
+  },
   inlineRow: {
     flexDirection: 'row',
     gap: 10,
@@ -540,8 +705,9 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   errorLine: {
-    color: '#FBBF24',
+    color: '#FCA5A5',
     fontSize: 12,
+    lineHeight: 16,
   },
   actionsColumn: {
     gap: 10,
@@ -568,9 +734,17 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: 'center',
   },
+  buttonDisabled: {
+    opacity: 0.6,
+  },
   flushButtonText: {
     color: '#38BDF8',
     fontSize: 13,
     fontWeight: '600',
+  },
+  helperNote: {
+    color: '#64748B',
+    fontSize: 11,
+    textAlign: 'center',
   },
 });
